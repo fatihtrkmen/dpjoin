@@ -14,7 +14,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-
+// scalastyle:off
 package org.apache.spark.sql.execution.cost
 
 import java.util.Locale
@@ -207,223 +207,408 @@ class LearnableCostJoinSelection(session : SparkSession) extends Strategy
     sqlConf.adaptiveNetworkWeight * networkCost + compCost
   }
 
-  def apply(plan: LogicalPlan): Seq[SparkPlan] = plan match {
+  def apply(plan: LogicalPlan): Seq[SparkPlan] = {
+    // val confName = sqlConf.getConfString("spark.sql.conf.name", "default")
+    // if (confName == "default") {
+    //   return Nil
+    // }
 
-    // If it is an equi-join, we first look at the join hints w.r.t. the following order:
-    //   1. broadcast hint: pick broadcast hash join if the join type is supported. If both sides
-    //      have the broadcast hints, choose the smaller side (based on stats) to broadcast.
-    //   2. sort merge hint: pick sort merge join if join keys are sortable.
-    //   3. shuffle hash hint: We pick shuffle hash join if the join type is supported. If both
-    //      sides have the shuffle hash hints, choose the smaller side (based on stats) as the
-    //      build side.
-    //   4. shuffle replicate NL hint: pick cartesian product if join type is inner like.
-    //
-    // If there is no hint or the hints are not applicable, we follow these rules one by one:
-    //   1. Pick broadcast hash join if one side is small enough to broadcast, and the join type
-    //      is supported. If both sides are small, choose the smaller side (based on stats)
-    //      to broadcast.
-    //   2. Pick shuffle hash join if one side is small enough to build local hash map, and is
-    //      much smaller than the other side, and `spark.sql.join.preferSortMergeJoin` is false.
-    //   3. Pick sort merge join if the join keys are sortable.
-    //   4. Pick cartesian product if join type is inner like.
-    //   5. Pick broadcast nested loop join as the final solution. It may OOM but we don't have
-    //      other choice.
-    case j @ ExtractEquiJoinKeys(joinType, leftKeys, rightKeys, nonEquiCond,
-    _, left, right, hint) =>
+    plan match {
 
-      def createBroadcastHashJoin(onlyLookingAtHint: Boolean, useAdaptiveCost: Boolean = false) = {
-        logInfo(s"createBroadcastHashJoin, hint: $onlyLookingAtHint")
-        val buildSide = if (!useAdaptiveCost) {
-          getBroadcastBuildSide(left, right, joinType, hint, onlyLookingAtHint, sqlConf)
-        } else {
-          getCostBasedBroadcastBuildSide(
-            left, right, joinType, hint, onlyLookingAtHint, sqlConf)
+      // If it is an equi-join, we first look at the join hints w.r.t. the following order:
+      //   1. broadcast hint: pick broadcast hash join if the join type is supported. If both sides
+      //      have the broadcast hints, choose the smaller side (based on stats) to broadcast.
+      //   2. sort merge hint: pick sort merge join if join keys are sortable.
+      //   3. shuffle hash hint: We pick shuffle hash join if the join type is supported. If both
+      //      sides have the shuffle hash hints, choose the smaller side (based on stats) as the
+      //      build side.
+      //   4. shuffle replicate NL hint: pick cartesian product if join type is inner like.
+      //
+      // If there is no hint or the hints are not applicable, we follow these rules one by one:
+      //   1. Pick broadcast hash join if one side is small enough to broadcast, and the join type
+      //      is supported. If both sides are small, choose the smaller side (based on stats)
+      //      to broadcast.
+      //   2. Pick shuffle hash join if one side is small enough to build local hash map, and is
+      //      much smaller than the other side, and `spark.sql.join.preferSortMergeJoin` is false.
+      //   3. Pick sort merge join if the join keys are sortable.
+      //   4. Pick cartesian product if join type is inner like.
+      //   5. Pick broadcast nested loop join as the final solution. It may OOM but we don't have
+      //      other choice.
+      case j @ ExtractEquiJoinKeys(joinType, leftKeys, rightKeys, nonEquiCond,
+      _, left, right, hint) =>
+
+        def createBroadcastHashJoin(onlyLookingAtHint: Boolean,
+        useAdaptiveCost: Boolean = false) =
+        {
+          // println(s"createBroadcastHashJoin strategy running")
+          val buildSide = if (!useAdaptiveCost) {
+            getBroadcastBuildSide(left, right, joinType, hint, onlyLookingAtHint, sqlConf)
+          } else {
+            getCostBasedBroadcastBuildSide(
+              left, right, joinType, hint, onlyLookingAtHint, sqlConf)
+          }
+          checkHintBuildSide(onlyLookingAtHint, buildSide, joinType, hint, true)
+          buildSide.map {
+            buildSide =>
+              Seq(BroadcastHashJoinExec(
+                leftKeys,
+                rightKeys,
+                joinType,
+                buildSide,
+                nonEquiCond,
+                planLater(left),
+                planLater(right)))
+          }
         }
-        checkHintBuildSide(onlyLookingAtHint, buildSide, joinType, hint, true)
-        buildSide.map {
-          buildSide =>
-            Seq(BroadcastHashJoinExec(
-              leftKeys,
-              rightKeys,
-              joinType,
-              buildSide,
-              nonEquiCond,
-              planLater(left),
-              planLater(right)))
+
+        def createShuffleHashJoin(onlyLookingAtHint: Boolean, useAdaptiveCost: Boolean = false) = {
+          // println(s"createShuffleHashJoin strategy running")
+          val buildSide = if (!useAdaptiveCost) {
+            getShuffleHashJoinBuildSide(
+              left, right, joinType, hint, onlyLookingAtHint, sqlConf)
+          } else {
+            getCostBasedShuffleHashJoinBuildSide(
+              left, right, joinType, hint, onlyLookingAtHint, sqlConf)
+          }
+          checkHintBuildSide(onlyLookingAtHint, buildSide, joinType, hint, false)
+          buildSide.map {
+            buildSide =>
+              Seq(ShuffledHashJoinExec(
+                leftKeys,
+                rightKeys,
+                joinType,
+                buildSide,
+                nonEquiCond,
+                planLater(left),
+                planLater(right)))
+          }
         }
-      }
 
-      def createShuffleHashJoin(onlyLookingAtHint: Boolean, useAdaptiveCost: Boolean = false) = {
-        logInfo(s"createShuffleHashJoin, hint: $onlyLookingAtHint")
-        val buildSide = if (!useAdaptiveCost) {
-          getShuffleHashJoinBuildSide(
-            left, right, joinType, hint, onlyLookingAtHint, sqlConf)
-        } else {
-          getCostBasedShuffleHashJoinBuildSide(
-            left, right, joinType, hint, onlyLookingAtHint, sqlConf)
-        }
-        checkHintBuildSide(onlyLookingAtHint, buildSide, joinType, hint, false)
-        buildSide.map {
-          buildSide =>
-            Seq(ShuffledHashJoinExec(
-              leftKeys,
-              rightKeys,
-              joinType,
-              buildSide,
-              nonEquiCond,
-              planLater(left),
-              planLater(right)))
-        }
-      }
-
-      def createSortMergeJoin() = {
-        logInfo(s"createSortMergeJoin")
-        if (RowOrdering.isOrderable(leftKeys)) {
-          Some(Seq(SortMergeJoinExec(
-            leftKeys, rightKeys, joinType, nonEquiCond, planLater(left), planLater(right))))
-        } else None
-      }
-
-      def createCartesianProduct() = {
-        logInfo(s"createCartesianProduct")
-        if (joinType.isInstanceOf[InnerLike]) {
-          // `CartesianProductExec` can't implicitly evaluate equal join condition, here we should
-          // pass the original condition which includes both equal and non-equal conditions.
-          Some(Seq(CartesianProductExec(planLater(left), planLater(right), j.condition)))
-        } else None
-      }
-
-      def createJoinWithoutHint() = {
-        val costBroadcastHash = costOfBroadcastHashJoin(left, right)
-        val costShuffleHash = costOfShuffleHashJoin(left, right)
-        val costSortMerge = costOfSortMerge(left, right)
-        val costCartesian = costOfCartesian(left, right)
-        val costBroadcastNL = costOfBroadcastNL(left, right)
-        val minCost = costBroadcastHash.min(costShuffleHash).min(costSortMerge)
-        val useAdaptiveCost = if (sqlConf.adaptiveCostJoinEnable && minCost != -1) {
-          true
-        } else false
-
-        val broadcastHash = if (minCost == costBroadcastHash || !useAdaptiveCost) {
-          createBroadcastHashJoin(false, useAdaptiveCost)
-        } else None
-        broadcastHash.orElse {
-          if (minCost == costShuffleHash  || !useAdaptiveCost) {
-            createShuffleHashJoin(false, useAdaptiveCost)
+        def createSortMergeJoin() = {
+          // println(s"createSortMergeJoin strategy running")
+          if (RowOrdering.isOrderable(leftKeys)) {
+            Some(Seq(SortMergeJoinExec(
+              leftKeys, rightKeys, joinType, nonEquiCond, planLater(left), planLater(right))))
           } else None
-        }.orElse {
-          createSortMergeJoin()
-        }.orElse {
-          if (costCartesian <= costBroadcastNL || !useAdaptiveCost) {
-            createCartesianProduct()
+        }
+
+        def createCartesianProduct() = {
+          // println(s"createCartesianProduct strategy running")
+          if (joinType.isInstanceOf[InnerLike]) {
+            // `CartesianProductExec` can't implicitly evaluate equal join condition, here we should
+            // pass the original condition which includes both equal and non-equal conditions.
+            Some(Seq(CartesianProductExec(planLater(left), planLater(right), j.condition)))
           } else None
-        }.getOrElse {
-          val buildSide = getSmallerSide(left, right)
-          Seq(BroadcastNestedLoopJoinExec(
-            planLater(left), planLater(right), buildSide, joinType, j.condition))
         }
-      }
 
-      if (hint.isEmpty) {
-        createJoinWithoutHint()
-      } else {
-        createBroadcastHashJoin(true)
-          .orElse { if (hintToSortMergeJoin(hint)) createSortMergeJoin() else None }
-          .orElse(createShuffleHashJoin(true))
-          .orElse { if (hintToShuffleReplicateNL(hint)) createCartesianProduct() else None }
-          .getOrElse(createJoinWithoutHint())
-      }
+        def createJoinWithMetrics(): Seq[SparkPlan] = {
+          val query = sqlConf.getConfString("query", "")
+          val runNumber = session.conf.get("runNumber", "1")
 
-    case j @ ExtractSingleColumnNullAwareAntiJoin(leftKeys, rightKeys)
-      if (sqlConf.adaptiveCostJoinEnable) =>
-      Seq(BroadcastHashJoinExec(leftKeys, rightKeys, LeftAnti, BuildRight,
-        None, planLater(j.left), planLater(j.right), isNullAwareAntiJoin = true))
+          // 1. Tum stratejilerin coslarini hesapla
+          val costBroadcastHash = costOfBroadcastHashJoin(left, right)
+          val costShuffleHash = costOfShuffleHashJoin(left, right)
+          val costSortMerge = costOfSortMerge(left, right)
+          val costBroadcastNL = costOfBroadcastNL(left, right)
+          val costCartesian = costOfCartesian(left, right)
 
-    // If it is not an equi-join, we first look at the join hints w.r.t. the following order:
-    //   1. broadcast hint: pick broadcast nested loop join. If both sides have the broadcast
-    //      hints, choose the smaller side (based on stats) to broadcast for inner and full joins,
-    //      choose the left side for right join, and choose right side for left join.
-    //   2. shuffle replicate NL hint: pick cartesian product if join type is inner like.
-    //
-    // If there is no hint or the hints are not applicable, we follow these rules one by one:
-    //   1. Pick broadcast nested loop join if one side is small enough to broadcast. If only left
-    //      side is broadcast-able and it's left join, or only right side is broadcast-able and
-    //      it's right join, we skip this rule. If both sides are small, broadcasts the smaller
-    //      side for inner and full joins, broadcasts the left side for right join, and broadcasts
-    //      right side for left join.
-    //   2. Pick cartesian product if join type is inner like.
-    //   3. Pick broadcast nested loop join as the final solution. It may OOM but we don't have
-    //      other choice. It broadcasts the smaller side for inner and full joins, broadcasts the
-    //      left side for right join, and broadcasts right side for left join.
-    case Join(left, right, joinType, condition, hint) =>
-      checkHintNonEquiJoin(hint)
-      val desiredBuildSide = if (joinType.isInstanceOf[InnerLike] || joinType == FullOuter) {
-        getSmallerSide(left, right)
-      } else {
-        // For perf reasons, `BroadcastNestedLoopJoinExec` prefers to broadcast left side if
-        // it's a right join, and broadcast right side if it's a left join.
-        // TODO: revisit it. If left side is much smaller than the right side, it may be better
-        // to broadcast the left side even if it's a left join.
-        if (canBuildBroadcastLeft(joinType)) BuildLeft else BuildRight
-      }
+          // 2. En dusuk maliyetli stratejiyi bul
+          val minCost = Seq(costBroadcastHash,
+            costShuffleHash, costSortMerge, costBroadcastNL, costCartesian).min
 
-      def createBroadcastNLJoin(buildLeft: Boolean, buildRight: Boolean) = {
-        logInfo(s"createBroadcastNLJoin")
-        val maybeBuildSide = if (buildLeft && buildRight) {
-          Some(desiredBuildSide)
-        } else if (buildLeft) {
-          Some(BuildLeft)
-        } else if (buildRight) {
-          Some(BuildRight)
+          val useAdaptiveCost = if (sqlConf.adaptiveCostJoinEnable && minCost != -1) true else false
+
+          // Tum join bilgilerini topla
+          val leftSize = left.stats.sizeInBytes
+          val rightSize = right.stats.sizeInBytes
+          val leftRow = left.stats.rowCount.getOrElse(BigInt(0))
+          val rightRow = right.stats.rowCount.getOrElse(BigInt(0))
+          val smallerSize = if (leftSize < rightSize) leftSize else rightSize
+          val biggerSize = if (leftSize > rightSize) leftSize else rightSize
+          val smallerRow = if (leftRow < rightRow) leftRow else rightRow
+          val biggerRow = if (leftRow > rightRow) leftRow else rightRow
+
+          // Secilen stratejiyi belirle
+          val selectedStrategy = if (minCost == costBroadcastHash || !useAdaptiveCost) {
+            "broadcasthash"
+          } else if (minCost == costShuffleHash || !useAdaptiveCost) {
+            "shufflehash"
+          } else if (minCost == costSortMerge) {
+            "sortmerge"
+          } else if (minCost == costBroadcastNL || !useAdaptiveCost) {
+            "broadcastnl"
+          } else {
+            "cartesian"
+          }
+
+          // Tum bilgileri tek bir map'te topla
+          val joinInfo = Map(
+            "runNumber" -> runNumber,
+            "leftSize" -> leftSize,
+            "rightSize" -> rightSize,
+            "leftTableRow" -> leftRow,
+            "rightTableRow" -> rightRow,
+            "smallerTableSize" -> smallerSize,
+            "biggerTableSize" -> biggerSize,
+            "smallerTableRow" -> smallerRow,
+            "biggerTableRow" -> biggerRow,
+            "numPartitions" -> 200,
+            "costs" -> Map(
+              "broadcasthash" -> costBroadcastHash,
+              "shufflehash" -> costShuffleHash,
+              "sortmerge" -> costSortMerge,
+              "broadcastnl" -> costBroadcastNL,
+              "cartesian" -> costCartesian
+            ),
+            "selectedStrategy" -> selectedStrategy,
+            "minCost" -> minCost,
+            "useAdaptiveCost" -> useAdaptiveCost
+          )
+
+          // Mevcut join bilgilerini al
+          val queryKey = s"${query}_${runNumber}"
+          val currentJoins = session.conf.get(queryKey, "{}")
+
+          // Yeni join bilgilerini ekle
+          val updatedJoins = try {
+            val existingJoins = scala.util.parsing.json.JSON.parseFull(currentJoins) match {
+              case Some(map) => map.asInstanceOf[Map[String, List[Map[String, Any]]]]
+              case None => Map[String, List[Map[String, Any]]]()
+            }
+            val currentQueryJoins = existingJoins.getOrElse(queryKey, List.empty)
+            existingJoins + (queryKey -> (currentQueryJoins :+ joinInfo))
+          } catch {
+            case e: Exception =>
+              println(s"DEBUG: Error parsing existing joins: ${e.getMessage}")
+              Map(queryKey -> List(joinInfo))
+          }
+
+          // Join bilgilerini standart JSON formatina donustur
+          val allRuns = updatedJoins(queryKey).map { run =>
+            val runCosts = run("costs").asInstanceOf[Map[String, Any]]
+            val runCostsJson = runCosts.map { case (k, v) => s""""$k": $v""" }.mkString(",")
+            s"""{
+               |    "runNumber": ${run("runNumber")},
+               |    "biggerTableSize": ${run("biggerTableSize")},
+               |    "selectedStrategy": "${run("selectedStrategy")}",
+               |    "minCost": ${run("minCost")},
+               |    "leftTableRow": ${run("leftTableRow")},
+               |    "smallerTableRow": ${run("smallerTableRow")},
+               |    "biggerTableRow": ${run("biggerTableRow")},
+               |    "rightTableRow": ${run("rightTableRow")},
+               |    "useAdaptiveCost": ${run("useAdaptiveCost")},
+               |    "rightSize": ${run("rightSize")},
+               |    "leftSize": ${run("leftSize")},
+               |    "smallerTableSize": ${run("smallerTableSize")},
+               |    "numPartitions": ${run("numPartitions")},
+               |    "costs": {${runCostsJson}}
+               |  }""".stripMargin
+          }.mkString(",\n")
+
+          val jsonString =
+            s"""{
+               |  "$queryKey": [
+               |$allRuns
+               |  ]
+               |}""".stripMargin
+
+          session.conf.set(queryKey, jsonString.replaceAll("\\s+", ""))
+
+          // 3. Stratejileri sirayla dene (orijinal mantık)
+          val broadcastHash = if (minCost == costBroadcastHash || !useAdaptiveCost) {
+            createBroadcastHashJoin(false, useAdaptiveCost)
+          } else None
+          broadcastHash.orElse {
+            if (minCost == costShuffleHash || !useAdaptiveCost) {
+              createShuffleHashJoin(false, useAdaptiveCost)
+            } else None
+          }.orElse {
+            createSortMergeJoin()
+          }.orElse {
+            if (costCartesian <= costBroadcastNL || !useAdaptiveCost) {
+              createCartesianProduct()
+            } else None
+          }.getOrElse {
+            val buildSide = getSmallerSide(left, right)
+            Seq(BroadcastNestedLoopJoinExec(
+              planLater(left), planLater(right), buildSide, joinType, j.condition))
+          }
+        }
+
+        if (hint.isEmpty) {
+          createJoinWithMetrics()
         } else {
-          None
+          createBroadcastHashJoin(true)
+            .orElse { if (hintToSortMergeJoin(hint)) createSortMergeJoin() else None }
+            .orElse(createShuffleHashJoin(true))
+            .orElse { if (hintToShuffleReplicateNL(hint)) createCartesianProduct() else None }
+            .getOrElse(createJoinWithMetrics())
         }
 
-        maybeBuildSide.map { buildSide =>
-          Seq(BroadcastNestedLoopJoinExec(
-            planLater(left), planLater(right), buildSide, joinType, condition))
-        }
-      }
+      case j @ ExtractSingleColumnNullAwareAntiJoin(leftKeys, rightKeys)
+        if (sqlConf.adaptiveCostJoinEnable) =>
+        Seq(BroadcastHashJoinExec(leftKeys, rightKeys, LeftAnti, BuildRight,
+          None, planLater(j.left), planLater(j.right), isNullAwareAntiJoin = true))
 
-      def createCartesianProduct() = {
-        logInfo(s"createCartesianProduct")
-        if (joinType.isInstanceOf[InnerLike]) {
-          Some(Seq(CartesianProductExec(planLater(left), planLater(right), condition)))
+      // If it is not an equi-join, we first look at the join hints w.r.t. the following order:
+      //   1. broadcast hint: pick broadcast nested loop join. If both sides have the broadcast
+      //      hints, choose the smaller side (based on stats) to broadcast for inner and full joins,
+      //      choose the left side for right join, and choose right side for left join.
+      //   2. shuffle replicate NL hint: pick cartesian product if join type is inner like.
+      //
+      // If there is no hint or the hints are not applicable, we follow these rules one by one:
+      //   1. Pick broadcast nested loop join if one side is small enough to broadcast. If only left
+      //      side is broadcast-able and it's left join, or only right side is broadcast-able and
+      //      it's right join, we skip this rule. If both sides are small, broadcasts the smaller
+      //      side for inner and full joins, broadcasts the left side for right join, and broadcasts
+      //      right side for left join.
+      //   2. Pick cartesian product if join type is inner like.
+      //   3. Pick broadcast nested loop join as the final solution. It may OOM but we don't have
+      //      other choice. It broadcasts the smaller side for inner and full joins, broadcasts the
+      //      left side for right join, and broadcasts right side for left join.
+      case Join(left, right, joinType, condition, hint) =>
+        checkHintNonEquiJoin(hint)
+        val desiredBuildSide = if (joinType.isInstanceOf[InnerLike] || joinType == FullOuter) {
+          getSmallerSide(left, right)
         } else {
-          None
+          // For perf reasons, `BroadcastNestedLoopJoinExec` prefers to broadcast left side if
+          // it's a right join, and broadcast right side if it's a left join.
+          // TODO: revisit it. If left side is much smaller than the right side, it may be better
+          // to broadcast the left side even if it's a left join.
+          if (canBuildBroadcastLeft(joinType)) BuildLeft else BuildRight
         }
-      }
 
-      def createJoinWithoutHint() = {
-        val useAdaptiveCost = if (sqlConf.adaptiveCostJoinEnable) true else false
-        val costCartesian = costOfCartesian(left, right)
-        val costBroadcastNL = costOfBroadcastNL(left, right)
-        val minCost = costCartesian.min(costBroadcastNL)
-        val exec = if (!useAdaptiveCost) {
-          createBroadcastNLJoin(canBroadcastBySize(left, sqlConf),
-            canBroadcastBySize(right, sqlConf))
-        } else if (minCost != -1 && minCost == costBroadcastNL) {
-          createBroadcastNLJoin(true, true)
+        def createBroadcastNLJoin(buildLeft: Boolean, buildRight: Boolean) = {
+          // println(s"createBroadcastNLJoin strategy running")
+          val maybeBuildSide = if (buildLeft && buildRight) {
+            Some(desiredBuildSide)
+          } else if (buildLeft) {
+            Some(BuildLeft)
+          } else if (buildRight) {
+            Some(BuildRight)
+          } else {
+            None
+          }
+
+          maybeBuildSide.map { buildSide =>
+            Seq(BroadcastNestedLoopJoinExec(
+              planLater(left), planLater(right), buildSide, joinType, condition))
+          }
+        }
+
+        def createCartesianProduct() = {
+          // println(s"createCartesianProduct strategy running")
+          if (joinType.isInstanceOf[InnerLike]) {
+            Some(Seq(CartesianProductExec(planLater(left), planLater(right), condition)))
+          } else {
+            None
+          }
+        }
+
+        def createJoinWithMetrics(): Seq[SparkPlan] = {
+          val query = sqlConf.getConfString("query", "")
+          val runNumber = session.conf.get("runNumber", "1")
+
+          val costCartesian = costOfCartesian(left, right)
+          val costBroadcastNL = costOfBroadcastNL(left, right)
+          val costs = Map(
+            "broadcastnl" -> costBroadcastNL,
+            "cartesian" -> costCartesian
+          )
+          val minCost = costs.values.min
+          val selectedStrategy = costs.minBy(_._2)._1
+          val useAdaptiveCost = sqlConf.adaptiveCostJoinEnable && minCost != -1
+
+          val leftSize = left.stats.sizeInBytes
+          val rightSize = right.stats.sizeInBytes
+          val leftRow = left.stats.rowCount.getOrElse(BigInt(0))
+          val rightRow = right.stats.rowCount.getOrElse(BigInt(0))
+
+          val joinInfo = Map(
+            "runNumber" -> runNumber,
+            "leftSize" -> leftSize,
+            "rightSize" -> rightSize,
+            "leftTableRow" -> leftRow,
+            "rightTableRow" -> rightRow,
+            "smallerTableSize" -> leftSize.min(rightSize),
+            "biggerTableSize" -> leftSize.max(rightSize),
+            "smallerTableRow" -> leftRow.min(rightRow),
+            "biggerTableRow" -> leftRow.max(rightRow),
+            "numPartitions" -> sqlConf.numShufflePartitions,
+            "costs" -> costs,
+            "selectedStrategy" -> selectedStrategy,
+            "minCost" -> minCost,
+            "useAdaptiveCost" -> useAdaptiveCost
+          )
+
+          val queryKey = s"${query}_${runNumber}"
+          val currentJoins = session.conf.get(queryKey, "{}")
+
+          val updatedJoins = try {
+            val existingJoins = scala.util.parsing.json.JSON.parseFull(currentJoins) match {
+              case Some(map) => map.asInstanceOf[Map[String, List[Map[String, Any]]]]
+              case None => Map[String, List[Map[String, Any]]]()
+            }
+            val currentQueryJoins = existingJoins.getOrElse(queryKey, List.empty)
+            existingJoins + (queryKey -> (currentQueryJoins :+ joinInfo))
+          } catch {
+            case _: Exception => Map(queryKey -> List(joinInfo))
+          }
+
+          val allRuns = updatedJoins(queryKey).map { run =>
+            val runCosts = run("costs").asInstanceOf[Map[String, Any]]
+            val runCostsJson = runCosts.map { case (k, v) => s""""$k": $v""" }.mkString(",")
+            s"""{
+               |    "runNumber": ${run("runNumber")},
+               |    "biggerTableSize": ${run("biggerTableSize")},
+               |    "selectedStrategy": "${run("selectedStrategy")}",
+               |    "minCost": ${run("minCost")},
+               |    "leftTableRow": ${run("leftTableRow")},
+               |    "smallerTableRow": ${run("smallerTableRow")},
+               |    "biggerTableRow": ${run("biggerTableRow")},
+               |    "rightTableRow": ${run("rightTableRow")},
+               |    "useAdaptiveCost": ${run("useAdaptiveCost")},
+               |    "rightSize": ${run("rightSize")},
+               |    "leftSize": ${run("leftSize")},
+               |    "smallerTableSize": ${run("smallerTableSize")},
+               |    "numPartitions": ${run("numPartitions")},
+               |    "costs": {${runCostsJson}}
+               |  }""".stripMargin
+          }.mkString(",\n")
+
+          val jsonString =
+            s"""{
+               |  "$queryKey": [
+               |$allRuns
+               |  ]
+               |}""".stripMargin
+          session.conf.set(queryKey, jsonString.replaceAll("\\s+", ""))
+
+          val exec = if (!useAdaptiveCost) {
+            createBroadcastNLJoin(
+              canBroadcastBySize(left, sqlConf), canBroadcastBySize(right, sqlConf))
+          } else if (minCost != -1 && selectedStrategy == "broadcastnl") {
+            createBroadcastNLJoin(true, true)
+          } else {
+            None
+          }
+          exec.orElse(createCartesianProduct()).getOrElse {
+            Seq(BroadcastNestedLoopJoinExec(
+              planLater(left), planLater(right), desiredBuildSide, joinType, condition))
+          }
+        }
+
+        if (hint.isEmpty) {
+          createJoinWithMetrics()
         } else {
-          None
+          createBroadcastNLJoin(hintToBroadcastLeft(hint), hintToBroadcastRight(hint))
+            .orElse { if (hintToShuffleReplicateNL(hint)) createCartesianProduct() else None }
+            .getOrElse(createJoinWithMetrics())
         }
-        exec.orElse{
-          createCartesianProduct()
-        }.getOrElse{
-          Seq(BroadcastNestedLoopJoinExec(
-            planLater(left), planLater(right), desiredBuildSide, joinType, condition))
-        }
-      }
 
-      if (hint.isEmpty) {
-        createJoinWithoutHint()
-      } else {
-        createBroadcastNLJoin(hintToBroadcastLeft(hint), hintToBroadcastRight(hint))
-          .orElse { if (hintToShuffleReplicateNL(hint)) createCartesianProduct() else None }
-          .getOrElse(createJoinWithoutHint())
-      }
-
-    // --- Cases where this strategy does not apply ---------------------------------------------
-    case _ => Nil
+      // --- Cases where this strategy does not apply ---------------------------------------------
+      case _ => Nil
+    }
   }
 }
+// scalastyle:on
