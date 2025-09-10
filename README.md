@@ -116,3 +116,13 @@ $SPARK_HOME/bin/spark-submit run-example [SPARK_OPTIONS] org.apache.spark.exampl
 
 - **COMMAND:** `execute` or `explain`  
 - **JOIN_STRATEGY:** `ShuffleSortJoin`, `ShuffleHashJoin`,
+
+### 📊 Results
+
+You can find the benchmark results in the [`results`](./results) directory.  
+This folder contains **JSON files** with the execution results for DPJoin.
+
+- Each JSON file represents the output of a TPC-DS query run.
+- Useful for analyzing query performance and join strategy comparison.
+
+[Open results directory](./results)
